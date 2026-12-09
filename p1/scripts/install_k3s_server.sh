@@ -13,12 +13,16 @@ systemctl disable --now firewalld 2>/dev/null || true
 
 echo ">>> Installing K3s server on ${NODE_IP} (iface ${IFACE})"
 
+# Part 1 runs no apps, so skip Traefik and metrics-server: on 1 CPU / 1 GB they
+# starve the API server until the agent times out trying to join.
 curl -sfL https://get.k3s.io | K3S_TOKEN="${K3S_TOKEN}" INSTALL_K3S_EXEC="server \
   --node-ip=${NODE_IP} \
   --bind-address=${NODE_IP} \
   --advertise-address=${NODE_IP} \
   --flannel-iface=${IFACE} \
   --tls-san=${NODE_IP} \
+  --disable=traefik \
+  --disable=metrics-server \
   --write-kubeconfig-mode=644" sh -
 
 echo ">>> Installing standalone kubectl"
