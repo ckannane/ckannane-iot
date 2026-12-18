@@ -11,12 +11,18 @@ GITLAB_HOST="gitlab.k3d.local"
 REPO_NAME="ckannane-iot"
 WORKDIR="${WORKDIR:-$HOME/${REPO_NAME}-gitlab}"
 
-echo ">>> Installing Helm (if missing)"
-if ! command -v helm >/dev/null 2>&1; then
-  curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+HELM_VERSION=$(helm version --template '{{.Version}}' 2>/dev/null || true)
+HELM_MAJOR="${HELM_VERSION%%.*}"
+if [[ -z "$HELM_MAJOR" || "${HELM_MAJOR#v}" -lt 4 ]]; then
+  echo ">>> Installing Helm 4"
+  curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash
+  # Keep Helm executable by the lab user even under a restrictive umask.
+  sudo chmod 0755 "${HELM_INSTALL_DIR:-/usr/local/bin}/helm"
 fi
 
-if ! k3d cluster list "${CLUSTER_NAME}" >/dev/null 2>&1; then
+if k3d cluster list "$CLUSTER_NAME" >/dev/null 2>&1; then
+  k3d cluster start "$CLUSTER_NAME" --wait --timeout 5m
+else
   echo ">>> Part 3 cluster not found, bootstrapping it first"
   bash "${HERE}/../../p3/scripts/bootstrap.sh"
 fi
@@ -24,6 +30,24 @@ fi
 echo ">>> Exposing Traefik (port 80) on the k3d load balancer"
 if ! docker port "k3d-${CLUSTER_NAME}-serverlb" 80 >/dev/null 2>&1; then
   k3d cluster edit "${CLUSTER_NAME}" --port-add "80:80@loadbalancer"
+fi
+
+KUBECONFIG=$(mktemp)
+export KUBECONFIG
+trap 'rm -f -- "$KUBECONFIG"' EXIT
+k3d kubeconfig get "$CLUSTER_NAME" > "$KUBECONFIG"
+echo ">>> Waiting for the K3s API"
+if ! timeout 120s bash -c '
+  until kubectl get --raw=/readyz --request-timeout=5s >/dev/null 2>&1; do
+    sleep 2
+  done
+'; then
+  echo "The K3s API did not become ready within 120 seconds." >&2
+  exit 1
+fi
+
+if ! kubectl -n argocd get deployment argocd-server >/dev/null 2>&1; then
+  bash "${HERE}/../../p3/scripts/bootstrap.sh"
 fi
 
 echo ">>> Resolving ${GITLAB_HOST} to this machine"
@@ -52,9 +76,15 @@ kubectl -n gitlab rollout status statefulset/gitlab-garage  --timeout=600s
 
 echo ">>> Configuring Garage: layout, access key and GitLab's buckets"
 garage_cli() { kubectl -n gitlab exec gitlab-garage-0 -- /garage "$@"; }
-until garage_cli status >/dev/null 2>&1; do sleep 3; done
-# Capture first: 'grep -q' exiting early would trip pipefail via SIGPIPE.
-if [[ "$(garage_cli status)" == *"NO ROLE ASSIGNED"* ]]; then
+DEADLINE=$((SECONDS + 120))
+until GARAGE_STATUS=$(garage_cli status 2>/dev/null); do
+  if (( SECONDS >= DEADLINE )); then
+    echo "Garage did not become ready. Check the gitlab-garage-0 pod logs." >&2
+    exit 1
+  fi
+  sleep 3
+done
+if [[ "$GARAGE_STATUS" == *"NO ROLE ASSIGNED"* ]]; then
   NODE_ID=$(garage_cli node id -q | cut -d@ -f1)
   garage_cli layout assign -z dc1 -c 5G "${NODE_ID}"
   garage_cli layout apply --version 1
@@ -90,16 +120,26 @@ signature_v2 = False
 
 echo ">>> Installing GitLab from the official Helm chart (10-20 minutes on first install)"
 helm repo add gitlab https://charts.gitlab.io/ --force-update
-helm repo update gitlab
 helm upgrade --install gitlab gitlab/gitlab \
   -n gitlab \
   -f "${HERE}/../confs/values.yaml" \
   --timeout 600s
 
+kubectl -n gitlab wait --for=condition=Complete jobs \
+  -l app=migrations,release=gitlab --timeout=1800s
+
+# The prepared defense VM pauses these services until the bonus demonstration.
+kubectl -n gitlab scale deployment -l 'release=gitlab,app in (webservice,sidekiq)' --replicas=1
+
 # Not 'rollout status': it gives up at the Deployment's 10-minute progress
 # deadline, and a first install waits that long for the database migrations.
 kubectl -n gitlab wait --for=condition=Available deployment/gitlab-webservice-default --timeout=1800s
-until curl -sf -o /dev/null "http://${GITLAB_HOST}/users/sign_in"; do
+DEADLINE=$((SECONDS + 300))
+until curl -fsS --max-time 10 -o /dev/null "http://${GITLAB_HOST}/users/sign_in"; do
+  if (( SECONDS >= DEADLINE )); then
+    echo "GitLab did not respond at http://${GITLAB_HOST}. Check the gitlab ingress and webservice." >&2
+    exit 1
+  fi
   echo "    waiting for http://${GITLAB_HOST} ..."
   sleep 10
 done
@@ -115,7 +155,7 @@ if [ ! -d "${WORKDIR}/.git" ]; then
   git -C "${WORKDIR}" init -q -b main
   git -C "${WORKDIR}" config user.name  "ckannane"
   git -C "${WORKDIR}" config user.email "ckannane@${GITLAB_HOST}"
-  git -C "${WORKDIR}" add .
+  git -C "${WORKDIR}" add deployment.yaml service.yaml
   git -C "${WORKDIR}" commit -q -m "wil-playground v1"
   git -C "${WORKDIR}" remote add origin \
     "http://root:${ROOT_PASS}@${GITLAB_HOST}/root/${REPO_NAME}.git"
@@ -134,10 +174,18 @@ kubectl -n argocd create secret generic gitlab-repo \
 
 echo ">>> Switching the Argo CD Application from GitHub to GitLab"
 kubectl apply -f "${HERE}/../confs/argocd-application.yaml"
+GITLAB_REVISION=$(git -C "${WORKDIR}" rev-parse main)
+kubectl -n argocd wait application/wil-playground \
+  --for=jsonpath='{.status.sync.revision}'="$GITLAB_REVISION" --timeout=300s
+kubectl -n argocd wait application/wil-playground \
+  --for=jsonpath='{.status.sync.status}'=Synced --timeout=300s
+kubectl -n dev rollout status deployment/wil-playground --timeout=300s
 
 echo
 echo ">>> Done."
-echo "    GitLab UI:   http://${GITLAB_HOST}  (user: root, password: ${ROOT_PASS})"
+echo "    GitLab UI:   http://${GITLAB_HOST}  (user: root)"
+echo "    To view the initial password, run this in a private terminal:"
+echo "    kubectl --context k3d-${CLUSTER_NAME} -n gitlab get secret gitlab-gitlab-initial-root-password -o jsonpath='{.data.password}' | base64 -d"
 echo "    Repo clone:  ${WORKDIR}"
 echo "    App:         curl http://localhost:8888/"
 echo "    Switch tag:  ${HERE}/set_version.sh v2"

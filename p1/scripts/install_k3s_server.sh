@@ -6,16 +6,22 @@ K3S_TOKEN="${K3S_TOKEN:?K3S_TOKEN env var required}"
 
 # Find the interface that holds our static private-network IP, regardless of
 # whether the distro names it eth1, enp0s8, enp0s9, etc.
-IFACE=$(ip -o addr show | awk -v ip="$NODE_IP" '$0 ~ ip {print $2}' | head -n1)
+IFACE=$(ip -o -4 addr show | awk -F '[ /]+' -v ip="$NODE_IP" '$4 == ip { print $2 }')
+: "${IFACE:?No interface has address ${NODE_IP}}"
+
+# Minimal Rocky images can omit the kernel modules used by kube-proxy.
+if ! modinfo xt_comment >/dev/null 2>&1 || ! modinfo xt_addrtype >/dev/null 2>&1; then
+  dnf install -y "kernel-modules-extra-$(uname -r)"
+fi
 
 # K3s recommends turning firewalld off; it blocks flannel/VXLAN between nodes.
 systemctl disable --now firewalld 2>/dev/null || true
 
 echo ">>> Installing K3s server on ${NODE_IP} (iface ${IFACE})"
 
-# Part 1 runs no apps, so skip Traefik and metrics-server: on 1 CPU / 1 GB they
-# starve the API server until the agent times out trying to join.
-curl -sfL https://get.k3s.io | K3S_TOKEN="${K3S_TOKEN}" INSTALL_K3S_EXEC="server \
+# Part 1 only needs node registration, so skip the optional controllers.
+curl -fsSL https://get.k3s.io | K3S_TOKEN="${K3S_TOKEN}" INSTALL_K3S_SYMLINK=force \
+  sh -s - server \
   --node-ip=${NODE_IP} \
   --bind-address=${NODE_IP} \
   --advertise-address=${NODE_IP} \
@@ -23,19 +29,11 @@ curl -sfL https://get.k3s.io | K3S_TOKEN="${K3S_TOKEN}" INSTALL_K3S_EXEC="server
   --tls-san=${NODE_IP} \
   --disable=traefik \
   --disable=metrics-server \
-  --write-kubeconfig-mode=644" sh -
+  --write-kubeconfig-mode=0640 \
+  --write-kubeconfig-group=vagrant
 
-echo ">>> Installing standalone kubectl"
-KUBECTL_VERSION=$(curl -sL https://dl.k8s.io/release/stable.txt)
-curl -sLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
-install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
-rm -f kubectl
-
-echo ">>> Wiring up kubeconfig for vagrant user"
-mkdir -p /home/vagrant/.kube
-cp /etc/rancher/k3s/k3s.yaml /home/vagrant/.kube/config
-chown -R vagrant:vagrant /home/vagrant/.kube
-grep -qxF 'export KUBECONFIG=/home/vagrant/.kube/config' /home/vagrant/.bashrc || \
-  echo 'export KUBECONFIG=/home/vagrant/.kube/config' >> /home/vagrant/.bashrc
+# Keep kubectl on the kubeconfig that K3s refreshes when it rotates certificates.
+install -d -o vagrant -g vagrant -m 0700 /home/vagrant/.kube
+runuser -u vagrant -- ln -sfn /etc/rancher/k3s/k3s.yaml /home/vagrant/.kube/config
 
 echo ">>> K3s server ready."

@@ -6,9 +6,9 @@ metadata:
 spec:
   project: default
   source:
-    repoURL: https://github.com/ckannane/ckannane-iot.git
-    targetRevision: HEAD
-    path: p3/confs/app
+    repoURL: https://github.com/ThEWoLf882-42/agimi-iot-deploy.git
+    targetRevision: main
+    path: .
   destination:
     server: https://kubernetes.default.svc
     namespace: dev

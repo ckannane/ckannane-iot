@@ -4,13 +4,29 @@
 # pushes it, so Argo CD picks up and syncs the change automatically.
 set -euo pipefail
 
-VERSION="${1:?usage: set_version.sh v1|v2}"
+if [[ $# -ne 1 || ( "$1" != v1 && "$1" != v2 ) ]]; then
+  echo "Usage: $0 v1|v2" >&2
+  exit 2
+fi
+
+VERSION="$1"
 WORKDIR="${WORKDIR:-$HOME/ckannane-iot-gitlab}"
-FILE="${WORKDIR}/deployment.yaml"
+MANIFEST="deployment.yaml"
 
-sed -i -E "s#(image: wil42/playground:)v[0-9]+#\1${VERSION}#" "$FILE"
-grep image "$FILE"
+if [[ ! -d "$WORKDIR/.git" ]]; then
+  echo "Run bonus/scripts/setup.sh to create the local GitLab checkout first." >&2
+  exit 1
+fi
+if [[ -n "$(git -C "$WORKDIR" status --porcelain -- "$MANIFEST")" ]]; then
+  echo "Commit or restore your edits to $MANIFEST before switching versions." >&2
+  exit 1
+fi
+git -C "$WORKDIR" pull --ff-only
 
-git -C "${WORKDIR}" add deployment.yaml
-git -C "${WORKDIR}" commit -m "switch wil-playground to ${VERSION}"
-git -C "${WORKDIR}" push
+sed -i -E "s|^([[:space:]]*image: wil42/playground:)v[12]$|\1${VERSION}|" "$WORKDIR/$MANIFEST"
+grep -E "^[[:space:]]*image: wil42/playground:${VERSION}$" "$WORKDIR/$MANIFEST"
+
+if ! git -C "$WORKDIR" diff --quiet -- "$MANIFEST"; then
+  git -C "$WORKDIR" commit --only -m "switch wil-playground to ${VERSION}" -- "$MANIFEST"
+fi
+git -C "$WORKDIR" push

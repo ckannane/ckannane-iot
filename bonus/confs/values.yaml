@@ -78,8 +78,8 @@ gitlab:
     minReplicas: 1
     maxReplicas: 1
   gitlab-shell:
-    minReplicas: 1
-    maxReplicas: 1
+    # The lab pushes over HTTP and uses the webservice for Argo CD.
+    enabled: false
   gitaly:
     resources:
       requests:
